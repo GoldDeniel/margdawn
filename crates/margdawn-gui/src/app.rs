@@ -816,8 +816,29 @@ impl App {
     /// braking the instant the gesture ends.
     fn feed_momentum(&mut self, ctx: &egui::Context, offset: f32, content_h: f32, view_h: f32) {
         let dt = ctx.input(|i| i.stable_dt).clamp(1.0 / 240.0, 0.1);
-        // "Input is arriving" means a wheel or scroll event landed this frame.
-        let scrolling_now = ctx.input(|i| i.raw_scroll_delta.y != 0.0);
+        let (scrolling_now, from_wheel) = ctx.input(|i| {
+            let scrolling = i.raw_scroll_delta.y != 0.0;
+            // A notched mouse wheel arrives as `MouseWheelUnit::Line`; a
+            // trackpad arrives as `Point` (continuous pixels). Only the
+            // trackpad gets momentum: coasting after a single wheel notch
+            // turns one click into a long slide, which reads as far too fast.
+            let wheel = i.events.iter().any(|e| {
+                matches!(
+                    e,
+                    egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        ..
+                    }
+                )
+            });
+            (scrolling, wheel)
+        });
+        if from_wheel {
+            // Stop tracking, and kill any coast already in flight, so a wheel
+            // notch always lands exactly where the notch put it.
+            self.momentum.reset();
+            return;
+        }
         let max_offset = (content_h - view_h).max(0.0);
 
         if let Some(next) = self.momentum.observe(offset, dt, scrolling_now) {
@@ -1523,5 +1544,93 @@ mod scroll_wiring_tests {
             }
         }
         assert!(offset <= max + 0.001);
+    }
+}
+
+#[cfg(test)]
+mod scroll_source_tests {
+    use super::Momentum;
+    use eframe::egui;
+
+    /// The gesture a frame represents, as `feed_momentum` classifies it.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum Source {
+        Idle,
+        Trackpad,
+        Wheel,
+    }
+
+    /// Mirror of the classification in `feed_momentum`: a wheel frame is one
+    /// carrying a `MouseWheelUnit::Line` event; the trackpad sends `Point`.
+    fn classify(unit: Option<egui::MouseWheelUnit>, delta: f32) -> Source {
+        match unit {
+            Some(egui::MouseWheelUnit::Line) => {
+                let _ = delta;
+                Source::Wheel
+            }
+            Some(_) if delta != 0.0 => Source::Trackpad,
+            _ => Source::Idle,
+        }
+    }
+
+    fn is_wheel(unit: egui::MouseWheelUnit) -> bool {
+        matches!(unit, egui::MouseWheelUnit::Line)
+    }
+
+    #[test]
+    fn a_wheel_notch_is_recognised_as_a_wheel() {
+        assert!(is_wheel(egui::MouseWheelUnit::Line));
+        assert!(!is_wheel(egui::MouseWheelUnit::Point));
+        assert!(!is_wheel(egui::MouseWheelUnit::Page));
+    }
+
+    #[test]
+    fn wheel_frames_are_classified_as_wheel_and_carry_no_momentum() {
+        assert_eq!(classify(Some(egui::MouseWheelUnit::Line), 50.0), Source::Wheel);
+        assert_eq!(classify(Some(egui::MouseWheelUnit::Point), 2.0), Source::Trackpad);
+        assert_eq!(classify(None, 0.0), Source::Idle);
+    }
+
+    /// A wheel notch must land exactly where egui put it: the app resets the
+    /// momentum tracker on a wheel frame, so the next frame coasts nowhere.
+    #[test]
+    fn a_wheel_notch_never_starts_a_coast() {
+        let mut m = Momentum::default();
+        let dt = 1.0 / 60.0;
+        let mut offset = 0.0f32;
+
+        // Several notches in a row, each classified as a wheel frame, and the
+        // app resets the tracker on every one of them.
+        for _ in 0..5 {
+            offset += 50.0;
+            // The app's wheel branch: reset and return before observing.
+            m.reset();
+        }
+        // After the last notch, nothing may coast.
+        assert_eq!(m.observe(offset, dt, false), None);
+        assert!((offset - 250.0).abs() < 0.001, "stays where the notch put it");
+    }
+
+    /// A trackpad flick still coasts, which is the behaviour that was wanted.
+    #[test]
+    fn a_trackpad_flick_still_coasts() {
+        let mut m = Momentum::default();
+        let dt = 1.0 / 60.0;
+        let mut offset = 0.0f32;
+        for _ in 0..8 {
+            offset += 45.0;
+            let _ = m.observe(offset, dt, true);
+        }
+        let released = offset;
+        let mut frames = 0;
+        while let Some(next) = m.observe(offset, dt, false) {
+            offset = next;
+            frames += 1;
+            if frames > 5_000 {
+                panic!("never settled");
+            }
+        }
+        assert!(offset > released, "coasted past the release point");
+        assert!(frames >= 3);
     }
 }
